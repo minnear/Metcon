@@ -1455,8 +1455,110 @@
     </div>
 
     <script>
-        // Store for integrated progress session history
-        let workoutHistory = JSON.parse(localStorage.getItem('workoutHistory')) || [];
+        // ---------- Safe storage helpers ----------
+        function safeParse(key, fallback) {
+            try {
+                const raw = localStorage.getItem(key);
+                if (raw === null) return fallback;
+                const val = JSON.parse(raw);
+                return (val === null || val === undefined) ? fallback : val;
+            } catch (e) {
+                console.warn('Corrupt localStorage entry ignored for key:', key, e);
+                return fallback;
+            }
+        }
+
+        function escapeHtml(str) {
+            return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
+        // Local (not UTC) YYYY-MM-DD key, so a "day" matches the user's calendar day
+        function localDateKey(date = new Date()) {
+            const y = date.getFullYear();
+            const m = String(date.getMonth() + 1).padStart(2, '0');
+            const d = String(date.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        // ---------- Unified workout history (single store) ----------
+        // One array holds BOTH the detailed workout records and their analytics
+        // (totalVolume, densityIndex, trendBadge, rollingAvg). Older versions kept
+        // analytics in a separate 'workoutHistory' key that could drift out of sync
+        // with the detailed records; loadUnifiedHistory() merges that legacy store
+        // in once, backfills analytics for older records, and removes the old key.
+        const HISTORY_KEY = 'workout_history';
+
+        function computeVolumeFromSets(summaryStructure) {
+            if (!Array.isArray(summaryStructure)) return 0;
+            let total = 0;
+            summaryStructure.forEach(item => {
+                if (item.isMetcon || !Array.isArray(item.sets)) return;
+                item.sets.forEach(s => {
+                    total += (parseFloat(s.reps) || 0) * (parseFloat(s.weight) || 0);
+                });
+            });
+            return total;
+        }
+
+        function loadUnifiedHistory() {
+            const detailed = safeParse(HISTORY_KEY, []);
+            const legacy = safeParse('workoutHistory', []);
+            const records = Array.isArray(detailed) ? detailed : [];
+
+            if (Array.isArray(legacy) && legacy.length > 0) {
+                const used = new Set();
+                legacy.forEach(a => {
+                    // Analytics were saved a few ms before the detailed record in the
+                    // same finish flow, so match on routine + closest id (a timestamp).
+                    let bestIdx = -1, bestDiff = Infinity;
+                    records.forEach((r, idx) => {
+                        if (used.has(idx) || r.routine !== a.routine) return;
+                        const diff = Math.abs((r.id || 0) - (a.id || 0));
+                        if (diff < bestDiff) { bestDiff = diff; bestIdx = idx; }
+                    });
+                    if (bestIdx >= 0 && bestDiff < 60000) {
+                        const r = records[bestIdx];
+                        if (r.totalVolume === undefined) r.totalVolume = a.totalVolume || 0;
+                        if (r.densityIndex === undefined) r.densityIndex = a.densityIndex || 0;
+                        if (r.trendBadge === undefined) r.trendBadge = a.trendBadge || '⚪ ➡️';
+                        if (r.rollingAvg === undefined) r.rollingAvg = a.rollingAvg || 0;
+                        if (r.durationMinutes === undefined) r.durationMinutes = a.durationMinutes || 0;
+                        if (!r.timestamp) r.timestamp = a.timestamp || null;
+                        used.add(bestIdx);
+                    } else {
+                        records.push({
+                            id: a.id, timestamp: a.timestamp || null, routine: a.routine,
+                            date: a.timestamp ? new Date(a.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '',
+                            duration: `${a.durationMinutes || 0} mins`, durationMinutes: a.durationMinutes || 0,
+                            estimatedCalories: 0, exercises: [], summaryStructure: [],
+                            totalVolume: a.totalVolume || 0, densityIndex: a.densityIndex || 0,
+                            trendBadge: a.trendBadge || '⚪ ➡️', rollingAvg: a.rollingAvg || 0
+                        });
+                    }
+                });
+                records.sort((x, y) => (y.id || 0) - (x.id || 0));
+                try { localStorage.setItem(HISTORY_KEY, JSON.stringify(records)); } catch (e) {}
+                localStorage.removeItem('workoutHistory');
+            }
+
+            // Backfill analytics for detailed records that predate them.
+            records.forEach(r => {
+                if (r.totalVolume === undefined) r.totalVolume = computeVolumeFromSets(r.summaryStructure);
+                if (r.durationMinutes === undefined) r.durationMinutes = parseInt(r.duration) || 0;
+                if (r.densityIndex === undefined) r.densityIndex = r.durationMinutes > 0 ? parseFloat((r.totalVolume / r.durationMinutes).toFixed(2)) : 0;
+                if (r.trendBadge === undefined) r.trendBadge = '⚪ ➡️';
+                if (r.rollingAvg === undefined) r.rollingAvg = r.totalVolume;
+                if (r.timestamp === undefined) r.timestamp = null;
+            });
+            return records;
+        }
+
+        let workoutHistory = loadUnifiedHistory();
+
+        function persistHistory() {
+            try { localStorage.setItem(HISTORY_KEY, JSON.stringify(workoutHistory)); }
+            catch (e) { console.warn('Could not persist workout history:', e); }
+        }
 
         let calendarDisplayDate = new Date();
 
@@ -1651,11 +1753,8 @@
             rollingAvg
           };
 
-          // Save to history array & persistent storage
-          workoutHistory.unshift(sessionData); // Newest first
-          localStorage.setItem('workoutHistory', JSON.stringify(workoutHistory));
-
-          renderHistoryTable();
+          // Analytics only — finishWorkout() attaches these to the single
+          // unified record it stores, so the two can never drift apart.
           return sessionData;
         }
 
@@ -1709,7 +1808,7 @@
           tableBody.innerHTML = filteredSessions.map(session => `
             <tr>
               <td>${new Date(session.timestamp).toLocaleDateString()}</td>
-              <td style="color:var(--accent); font-weight:600;">${session.routine || 'General'}</td>
+              <td style="color:var(--accent); font-weight:600;">${escapeHtml(session.routine || 'General')}</td>
               <td><strong>${session.totalVolume.toLocaleString()}</strong> lbs</td>
               <td>${session.densityIndex} lbs/min</td>
               <td><span title="4-Session Workload Avg: ${session.rollingAvg} lbs">${session.trendBadge}</span></td>
@@ -1726,27 +1825,8 @@
                 quantity = parseFloat(qtyMatch[1]);
             }
 
-            const searchQuery = rawText.replace(/^(\d+(\.\d+)?)\s*/, '');
-
-            try {
-                const apiUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchQuery)}&search_simple=1&action=process&json=1&page_size=1`;
-                const response = await fetch(apiUrl);
-                if (response.ok) {
-                    const data = await response.json();
-                    if (data && data.products && data.products.length > 0) {
-                        const product = data.products[0];
-                        const nutriments = product.nutriments;
-                        let kcalPer100g = nutriments ? (nutriments['energy-kcal_100g'] || nutriments['energy-kcal_value'] || nutriments['energy-kcal']) : null;
-
-                        if (kcalPer100g && !isNaN(kcalPer100g)) {
-                            return Math.round(kcalPer100g * quantity);
-                        }
-                    }
-                }
-            } catch (err) {
-                console.warn("External calorie API offline, using fallback estimator:", err);
-            }
-
+            // 1. Local database first — its values are per item/serving, which is
+            //    how food is actually logged, so it is the most trustworthy source.
             for (let item of calorieDatabase) {
                 for (let kw of item.keywords) {
                     if (rawText.includes(kw)) {
@@ -1755,6 +1835,29 @@
                 }
             }
 
+            // 2. Open Food Facts — only trusted when it reports calories PER SERVING.
+            //    Its headline figures are per 100 g, which are not per item and must
+            //    never be multiplied by a count (the old bug); without serving data
+            //    we fall through to the generic estimate instead.
+            const searchQuery = rawText.replace(/^(\d+(\.\d+)?)\s*/, '');
+            try {
+                const apiUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchQuery)}&search_simple=1&action=process&json=1&page_size=1`;
+                const response = await fetch(apiUrl);
+                if (response.ok) {
+                    const data = await response.json();
+                    if (data && data.products && data.products.length > 0) {
+                        const nutriments = data.products[0].nutriments || {};
+                        const kcalPerServing = nutriments['energy-kcal_serving'];
+                        if (kcalPerServing && !isNaN(kcalPerServing)) {
+                            return Math.round(kcalPerServing * quantity);
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn("External calorie API unavailable, using fallback estimator:", err);
+            }
+
+            // 3. Generic fallback estimate.
             return Math.round(150 * quantity);
         }
 
@@ -1805,7 +1908,7 @@
         }
 
         function populateBiometricsFromHistory() {
-            const biometrics = JSON.parse(localStorage.getItem('biometrics_history') || '[]');
+            const biometrics = safeParse('biometrics_history', []);
             const weightInput = document.getElementById('bioWeightInput');
             const waistInput = document.getElementById('bioWaistInput');
 
@@ -1821,13 +1924,13 @@
         }
 
         function getStoredWeight(exerciseName, fallback) {
-            const weightsHistory = JSON.parse(localStorage.getItem('exercise_weights') || '{}');
+            const weightsHistory = safeParse('exercise_weights', {});
             return weightsHistory[exerciseName] !== undefined ? weightsHistory[exerciseName] : (fallback || '');
         }
 
         function saveStoredWeight(exerciseName, weightVal) {
             if (!weightVal) return;
-            let weightsHistory = JSON.parse(localStorage.getItem('exercise_weights') || '{}');
+            let weightsHistory = safeParse('exercise_weights', {});
             weightsHistory[exerciseName] = weightVal;
             localStorage.setItem('exercise_weights', JSON.stringify(weightsHistory));
         }
@@ -1870,7 +1973,7 @@
             document.getElementById('calendarMonthLabel').textContent = `${monthNames[month]} ${year}`;
             document.getElementById('currentYearLabel').textContent = year;
 
-            const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+            const history = workoutHistory;
 
             // Compute running yearly tally for current year
             const yearlyCount = history.filter(item => {
@@ -1937,7 +2040,7 @@
             const liveVal = document.getElementById('bioWeightInput').value;
             if (liveVal) return parseFloat(liveVal);
 
-            const biometrics = JSON.parse(localStorage.getItem('biometrics_history') || '[]');
+            const biometrics = safeParse('biometrics_history', []);
             for (let i = biometrics.length - 1; i >= 0; i--) {
                 if (biometrics[i].weight) return biometrics[i].weight;
             }
@@ -1960,7 +2063,7 @@
                 waist: waistVal ? parseFloat(waistVal) : null
             };
 
-            let biometricsHistory = JSON.parse(localStorage.getItem('biometrics_history') || '[]');
+            let biometricsHistory = safeParse('biometrics_history', []);
             biometricsHistory.push(record);
             localStorage.setItem('biometrics_history', JSON.stringify(biometricsHistory));
 
@@ -1968,7 +2071,7 @@
         }
 
         function loadCalorieBiometrics() {
-            const bio = JSON.parse(localStorage.getItem('static_user_biometrics') || '{}');
+            const bio = safeParse('static_user_biometrics', {});
             if (bio.height) document.getElementById('calcHeight').value = bio.height;
             if (bio.age) document.getElementById('calcAge').value = bio.age;
             if (bio.sex) document.getElementById('calcSex').value = bio.sex;
@@ -1990,8 +2093,8 @@
                 return;
             }
 
-            if (!heightInches || !age) {
-                alert("Please enter both height and age to calculate BMR.");
+            if ((!heightInches || !age) && !(parseFloat(leanMass) > 0)) {
+                alert("Please enter both height and age to calculate BMR (or provide lean mass).");
                 return;
             }
 
@@ -2002,7 +2105,11 @@
             const heightCm = heightInches * 2.54;
             const s = (sex === 'male') ? 5 : -161;
 
-            const bmr = (10 * weightKg) + (6.25 * heightCm) - (5 * age) + s;
+            // With lean mass provided, Katch-McArdle is more accurate than Mifflin-St Jeor.
+            const leanMassKg = parseFloat(leanMass) > 0 ? parseFloat(leanMass) * 0.45359237 : 0;
+            const bmr = leanMassKg > 0
+                ? 370 + (21.6 * leanMassKg)
+                : (10 * weightKg) + (6.25 * heightCm) - (5 * age) + s;
             const bmrRounded = Math.round(bmr);
 
             const activityMultipliers = {
@@ -2047,8 +2154,8 @@
                 calories: estimatedCals
             };
 
-            const todayKey = 'food_log_' + new Date().toISOString().slice(0,10);
-            let dailyLog = JSON.parse(localStorage.getItem(todayKey) || '[]');
+            const todayKey = 'food_log_' + localDateKey();
+            let dailyLog = safeParse(todayKey, []);
             dailyLog.push(foodRecord);
             localStorage.setItem(todayKey, JSON.stringify(dailyLog));
 
@@ -2057,8 +2164,8 @@
         }
 
         function removeFoodItem(id) {
-            const todayKey = 'food_log_' + new Date().toISOString().slice(0,10);
-            let dailyLog = JSON.parse(localStorage.getItem(todayKey) || '[]');
+            const todayKey = 'food_log_' + localDateKey();
+            let dailyLog = safeParse(todayKey, []);
             dailyLog = dailyLog.filter(item => item.id !== id);
             localStorage.setItem(todayKey, JSON.stringify(dailyLog));
             renderFoodLog();
@@ -2066,14 +2173,14 @@
 
         function clearTodayFoodLog() {
             if (confirm("Clear all logged food items for today?")) {
-                const todayKey = 'food_log_' + new Date().toISOString().slice(0,10);
+                const todayKey = 'food_log_' + localDateKey();
                 localStorage.removeItem(todayKey);
                 renderFoodLog();
             }
         }
 
         function calculateTodayExerciseBurn() {
-            const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+            const history = workoutHistory;
             const todayStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
             const weightLbs = getLatestWeightLbs();
             const weightKg = weightLbs * 0.45359237;
@@ -2091,21 +2198,25 @@
                     }
                 }
             });
+            persistHistory();
             return totalBurn;
         }
 
         function getStoredTDEEAndBMR() {
-            const bio = JSON.parse(localStorage.getItem('static_user_biometrics') || '{}');
+            const bio = safeParse('static_user_biometrics', {});
             const weightLbs = getLatestWeightLbs();
             
-            if (!bio.height || !bio.age || !weightLbs) {
+            const leanMassKg = parseFloat(bio.leanMass) > 0 ? parseFloat(bio.leanMass) * 0.45359237 : 0;
+            if ((!bio.height || !bio.age || !weightLbs) && leanMassKg <= 0) {
                 return { bmr: 1600, tdee: 2200 };
             }
 
             const weightKg = weightLbs * 0.45359237;
             const heightCm = bio.height * 2.54;
             const s = (bio.sex === 'male') ? 5 : -161;
-            const bmr = Math.round((10 * weightKg) + (6.25 * heightCm) - (5 * bio.age) + s);
+            const bmr = leanMassKg > 0
+                ? Math.round(370 + (21.6 * leanMassKg))
+                : Math.round((10 * weightKg) + (6.25 * heightCm) - (5 * bio.age) + s);
 
             const multipliers = { sedentary: 1.2, light: 1.375, moderate: 1.55, heavy: 1.725 };
             const tdee = Math.round(bmr * (multipliers[bio.activity] || 1.375));
@@ -2122,7 +2233,7 @@
 
         function calculateCurrentWeekCalorieNet(tdeeTarget) {
             const monday = getMondayOfWeek(new Date());
-            const workoutHistory = JSON.parse(localStorage.getItem('workout_history') || '[]');
+            
             
             let weekNetDeficitOrSurplus = 0;
 
@@ -2130,10 +2241,10 @@
                 const currentDay = new Date(monday);
                 currentDay.setDate(monday.getDate() + i);
 
-                const dateKey = 'food_log_' + currentDay.toISOString().slice(0, 10);
+                const dateKey = 'food_log_' + localDateKey(currentDay);
                 const dateMatchStr = currentDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 
-                const foodLog = JSON.parse(localStorage.getItem(dateKey) || '[]');
+                const foodLog = safeParse(dateKey, []);
                 const foodCals = foodLog.reduce((sum, item) => sum + (item.calories || 0), 0);
 
                 let exerciseCals = 0;
@@ -2152,8 +2263,8 @@
         }
 
         function renderFoodLog() {
-            const todayKey = 'food_log_' + new Date().toISOString().slice(0,10);
-            const dailyLog = JSON.parse(localStorage.getItem(todayKey) || '[]');
+            const todayKey = 'food_log_' + localDateKey();
+            const dailyLog = safeParse(todayKey, []);
             const container = document.getElementById('foodList');
             const statusBadge = document.getElementById('endOfDayStatusBadge');
             
@@ -2164,7 +2275,7 @@
                 totalFood += item.calories;
                 html += `
                     <div class="food-item-row">
-                        <span>${item.text}</span>
+                        <span>${escapeHtml(item.text)}</span>
                         <div>
                             <strong style="color:var(--accent); margin-right:8px;">+${item.calories} kcal</strong>
                             <button onclick="removeFoodItem(${item.id})">✕</button>
@@ -2250,15 +2361,15 @@
                 const d = new Date();
                 d.setDate(d.getDate() - i);
                 historyKeys.push({
-                    dateKey: 'food_log_' + d.toISOString().slice(0, 10),
+                    dateKey: 'food_log_' + localDateKey(d),
                     label: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
                     dateMatchStr: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
                 });
             }
 
-            const workoutHistory = JSON.parse(localStorage.getItem('workout_history') || '[]');
+            
             const dataPoints = historyKeys.map(k => {
-                const foodLog = JSON.parse(localStorage.getItem(k.dateKey) || '[]');
+                const foodLog = safeParse(k.dateKey, []);
                 const foodCals = foodLog.reduce((sum, item) => sum + (item.calories || 0), 0);
 
                 let exerciseCals = 0;
@@ -2637,7 +2748,7 @@
                     <div class="set-input-row" style="margin-top:10px;">
                         <div class="input-group">
                             <label>Log Result / Time</label>
-                            <input type="text" id="metcon-input-${CSS.escape(metcon.name)}" value="${state.result}" placeholder="e.g. 10 mins continuous" oninput="updateMetconResult('${escapedName}', this.value)">
+                            <input type="text" id="metcon-input-${CSS.escape(metcon.name)}" value="${escapeHtml(state.result)}" placeholder="e.g. 10 mins continuous" oninput="updateMetconResult('${escapedName}', this.value)">
                         </div>
                         <button class="accept-set-btn" onclick="toggleMetconCheck('${escapedName}')" title="Check Off Metcon">${state.completed ? '✓' : '✓ Check'}</button>
                     </div>
@@ -2717,16 +2828,16 @@
 
             for (const [name, state] of Object.entries(activeWorkoutState)) {
                 if (name === 'warmups') continue;
-                html += `<div class="summary-exercise-block"><h4>${name}</h4>`;
+                html += `<div class="summary-exercise-block"><h4>${escapeHtml(name)}</h4>`;
                 if (state.isMetcon) {
-                    html += `<div>Result: ${state.result ? state.result : (state.completed ? 'Completed ✓' : 'Not logged yet')}</div>`;
+                    html += `<div>Result: ${state.result ? escapeHtml(state.result) : (state.completed ? 'Completed ✓' : 'Not logged yet')}</div>`;
                 } else {
                     if (state.completedSets.length === 0) {
                         html += `<div style="color:var(--text-secondary); font-size:0.8rem;">No sets completed yet.</div>`;
                     } else {
                         state.completedSets.forEach(set => {
                             const unitStr = isNaN(parseFloat(set.weight)) ? '' : ` ${set.unit || 'lbs'}`;
-                            html += `<div style="font-size:0.82rem; color:var(--text-secondary);">Set ${set.setNum}: <strong>${set.weight}${unitStr}</strong> — <strong>${set.reps}</strong></div>`;
+                            html += `<div style="font-size:0.82rem; color:var(--text-secondary);">Set ${set.setNum}: <strong>${escapeHtml(set.weight)}${unitStr}</strong> — <strong>${escapeHtml(set.reps)}</strong></div>`;
                         });
                     }
                 }
@@ -2779,22 +2890,29 @@
                 }
             }
 
-            // Perform calculations and log to the progress & trend tracker for this specific workload
-            saveWorkoutSession(dynamicSets, durationMins, currentActiveRoutine);
+            // Compute analytics against prior sessions, then store ONE unified
+            // record carrying both the details and the analytics.
+            const analytics = saveWorkoutSession(dynamicSets, durationMins, currentActiveRoutine);
 
             const workoutRecord = {
                 id: Date.now(),
+                timestamp: new Date().toISOString(),
                 routine: currentActiveRoutine,
                 duration: `${durationMins} min${durationMins > 1 ? 's' : ''}`,
+                durationMinutes: durationMins,
                 estimatedCalories: estimatedBurn,
                 date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
                 exercises: exerciseRows,
-                summaryStructure: summaryStructure
+                summaryStructure: summaryStructure,
+                totalVolume: analytics.totalVolume,
+                densityIndex: analytics.densityIndex,
+                trendBadge: analytics.trendBadge,
+                rollingAvg: analytics.rollingAvg
             };
 
-            let history = JSON.parse(localStorage.getItem('workout_history') || '[]');
-            history.unshift(workoutRecord);
-            localStorage.setItem('workout_history', JSON.stringify(history));
+            workoutHistory.unshift(workoutRecord);
+            persistHistory();
+            renderHistoryTable();
 
             alert(`Workout completed in ${workoutRecord.duration}! Estimated ~${estimatedBurn} kcal burned.`);
             resetWorkspace();
@@ -2821,19 +2939,15 @@
 
         function deleteWorkoutRecord(id) {
             if (confirm("Are you sure you want to delete this workout from your history?")) {
-                let history = JSON.parse(localStorage.getItem('workout_history') || '[]');
-                history = history.filter(item => item.id !== id);
-                localStorage.setItem('workout_history', JSON.stringify(history));
-
                 workoutHistory = workoutHistory.filter(item => item.id !== id);
-                localStorage.setItem('workoutHistory', JSON.stringify(workoutHistory));
+                persistHistory();
 
                 renderHistoryAndTrends();
             }
         }
 
         function openHistorySummaryModal(id) {
-            const history = JSON.parse(localStorage.getItem('workout_history') || '[]');
+            const history = workoutHistory;
             const record = history.find(item => item.id === id);
             if (!record) return;
 
@@ -2845,22 +2959,22 @@
 
             if (record.summaryStructure && record.summaryStructure.length > 0) {
                 record.summaryStructure.forEach(item => {
-                    html += `<div class="summary-exercise-block"><h4>${item.name}</h4>`;
+                    html += `<div class="summary-exercise-block"><h4>${escapeHtml(item.name)}</h4>`;
                     if (item.isMetcon) {
-                        html += `<div>Result: ${item.result}</div>`;
+                        html += `<div>Result: ${escapeHtml(item.result)}</div>`;
                     } else if (!item.sets || item.sets.length === 0) {
                         html += `<div style="color:var(--text-secondary); font-size:0.8rem;">No sets logged.</div>`;
                     } else {
                         item.sets.forEach(s => {
                             const unitStr = isNaN(parseFloat(s.weight)) ? '' : ` ${s.unit || 'lbs'}`;
-                            html += `<div style="font-size:0.82rem; color:var(--text-secondary);">Set ${s.setNum}: <strong>${s.weight}${unitStr}</strong> — <strong>${s.reps}</strong></div>`;
+                            html += `<div style="font-size:0.82rem; color:var(--text-secondary);">Set ${s.setNum}: <strong>${escapeHtml(s.weight)}${unitStr}</strong> — <strong>${escapeHtml(s.reps)}</strong></div>`;
                         });
                     }
                     html += `</div>`;
                 });
             } else {
                 record.exercises.forEach(ex => {
-                    html += `<div class="summary-exercise-block"><h4>${ex.name}</h4><div style="font-size:0.85rem; color:var(--text-primary);">${ex.details}</div></div>`;
+                    html += `<div class="summary-exercise-block"><h4>${escapeHtml(ex.name)}</h4><div style="font-size:0.85rem; color:var(--text-primary);">${escapeHtml(ex.details)}</div></div>`;
                 });
             }
 
@@ -2878,8 +2992,8 @@
             renderHistoryTable();
 
             const container = document.getElementById('historyContainer');
-            let history = JSON.parse(localStorage.getItem('workout_history') || '[]');
-            const biometrics = JSON.parse(localStorage.getItem('biometrics_history') || '[]');
+            let history = workoutHistory;
+            const biometrics = safeParse('biometrics_history', []);
             const weightLbs = getLatestWeightLbs();
             const weightKg = weightLbs * 0.45359237;
 
@@ -2900,7 +3014,7 @@
                 }
             });
             if (historyUpdated) {
-                localStorage.setItem('workout_history', JSON.stringify(history));
+                persistHistory();
             }
 
             let html = '';
@@ -2912,7 +3026,7 @@
                     <div class="history-card">
                         <div class="history-header">
                             <div class="history-title-group">
-                                <span class="history-routine">${item.routine} Workout</span>
+                                <span class="history-routine">${escapeHtml(item.routine)} Workout</span>
                                 <div class="history-date">${item.date}</div>
                                 <div class="history-meta-badges">
                                     <span class="meta-pill">⏱️ ${durationText}</span>
@@ -2928,8 +3042,8 @@
                 item.exercises.forEach(ex => {
                     html += `
                         <div class="history-exercise-row">
-                            <strong>${ex.name}</strong>
-                            <span>${ex.details}</span>
+                            <strong>${escapeHtml(ex.name)}</strong>
+                            <span>${escapeHtml(ex.details)}</span>
                         </div>
                     `;
                 });
@@ -3008,37 +3122,61 @@
             });
         }
 
-        // Rest timer logic
+        // Rest timer logic — driven by an absolute end time so it stays accurate
+        // even when the interval is throttled (e.g. the phone screen is asleep).
         let timerSeconds = 90;
         let timerInterval = null;
+        let timerEndAt = null;
+        let timerOnFinish = null;
+
+        function timerTick() {
+            const remaining = Math.max(0, Math.ceil((timerEndAt - Date.now()) / 1000));
+            timerSeconds = remaining;
+            updateTimerDisplay();
+            if (remaining <= 0) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+                timerEndAt = null;
+                const btn = document.getElementById('timerBtn');
+                if (btn) btn.textContent = 'Start';
+                const cb = timerOnFinish;
+                timerOnFinish = null;
+                const bar = document.getElementById('inlineRestTimer');
+                if (bar) bar.classList.add('flash-active');
+                setTimeout(() => { if (bar) bar.classList.remove('flash-active'); }, 2000);
+                if (cb) cb();
+            }
+        }
+
+        function startTimerCountdown(onFinish) {
+            timerEndAt = Date.now() + timerSeconds * 1000;
+            timerOnFinish = onFinish || null;
+            const btn = document.getElementById('timerBtn');
+            if (btn) btn.textContent = 'Pause';
+            clearInterval(timerInterval);
+            timerInterval = setInterval(timerTick, 250);
+            timerTick();
+        }
 
         function toggleTimer() {
             const btn = document.getElementById('timerBtn');
             if (timerInterval) {
+                // Pause: freeze the remaining seconds
+                timerSeconds = Math.max(0, Math.ceil((timerEndAt - Date.now()) / 1000));
                 clearInterval(timerInterval);
                 timerInterval = null;
-                btn.textContent = 'Start';
+                timerEndAt = null;
+                if (btn) btn.textContent = 'Start';
             } else {
-                btn.textContent = 'Pause';
-                timerInterval = setInterval(() => {
-                    if (timerSeconds > 0) {
-                        timerSeconds--;
-                        updateTimerDisplay();
-                    } else {
-                        clearInterval(timerInterval);
-                        timerInterval = null;
-                        btn.textContent = 'Start';
-                        const bar = document.getElementById('inlineRestTimer');
-                        if (bar) bar.classList.add('flash-active');
-                        setTimeout(() => { if (bar) bar.classList.remove('flash-active'); }, 2000);
-                    }
-                }, 1000);
+                startTimerCountdown(timerOnFinish);
             }
         }
 
         function resetTimer() {
             clearInterval(timerInterval);
             timerInterval = null;
+            timerEndAt = null;
+            timerOnFinish = null;
             timerSeconds = 90;
             updateTimerDisplay();
             const btn = document.getElementById('timerBtn');
@@ -3054,8 +3192,6 @@
         }
 
         function startRestForExercise(restSec, exerciseName) {
-            clearInterval(timerInterval);
-            timerInterval = null;
             timerSeconds = restSec;
             updateTimerDisplay();
 
@@ -3064,23 +3200,9 @@
                 restBtn.classList.add('rest-btn-pulsing');
             }
 
-            const mainBtn = document.getElementById('timerBtn');
-            if (mainBtn) mainBtn.textContent = 'Pause';
-
-            timerInterval = setInterval(() => {
-                if (timerSeconds > 0) {
-                    timerSeconds--;
-                    updateTimerDisplay();
-                } else {
-                    clearInterval(timerInterval);
-                    timerInterval = null;
-                    if (mainBtn) mainBtn.textContent = 'Start';
-                    if (restBtn) restBtn.classList.remove('rest-btn-pulsing');
-                    const bar = document.getElementById('inlineRestTimer');
-                    if (bar) bar.classList.add('flash-active');
-                    setTimeout(() => { if (bar) bar.classList.remove('flash-active'); }, 2000);
-                }
-            }, 1000);
+            startTimerCountdown(() => {
+                if (restBtn) restBtn.classList.remove('rest-btn-pulsing');
+            });
         }
 
         window.onload = () => {

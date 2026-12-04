@@ -1438,6 +1438,16 @@
 
         <div class="section-title">Past Workout Log</div>
         <div id="historyContainer"></div>
+
+        <div class="chart-container" style="margin-top:20px;">
+            <h3>Your Data</h3>
+            <p style="font-size:0.8rem; color:var(--text-secondary); margin:6px 0 12px;">All of your workouts, measurements and food logs live only in this browser. Export a backup before clearing browser data or switching phones.</p>
+            <div style="display:flex; gap:8px;">
+                <button class="summary-toggle-btn" onclick="exportAppData()">⬇ Export Backup</button>
+                <button class="save-bio-btn" style="margin-top:0; width:auto; flex:1;" onclick="document.getElementById('importFileInput').click()">⬆ Import Backup</button>
+            </div>
+            <input type="file" id="importFileInput" accept="application/json,.json" style="display:none;" onchange="if (this.files[0]) importAppDataFile(this.files[0]); this.value='';">
+        </div>
     </div>
 
     <!-- MODAL POPUP FOR HISTORICAL WORKOUT SUMMARY -->
@@ -1558,6 +1568,65 @@
         function persistHistory() {
             try { localStorage.setItem(HISTORY_KEY, JSON.stringify(workoutHistory)); }
             catch (e) { console.warn('Could not persist workout history:', e); }
+        }
+
+        // ---------- Data export / import (backup) ----------
+        // Everything the app stores lives in this browser only, so a backup is
+        // the only protection against losing it to a cleared cache or a new phone.
+        const APP_STORAGE_KEYS = [
+            'workout_history', 'biometrics_history', 'exercise_weights',
+            'static_user_biometrics'
+        ];
+
+        function collectAppData() {
+            const data = { app: 'Metcon', exportedAt: new Date().toISOString(), version: 2, data: {} };
+            APP_STORAGE_KEYS.forEach(k => {
+                const isObjectKey = (k === 'exercise_weights' || k === 'static_user_biometrics');
+                data.data[k] = safeParse(k, isObjectKey ? {} : []);
+            });
+            // Food logs are per-day keys: food_log_YYYY-MM-DD
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith('food_log_')) data.data[k] = safeParse(k, []);
+            }
+            return data;
+        }
+
+        function exportAppData() {
+            const payload = collectAppData();
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'metcon-backup-' + localDateKey() + '.json';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        }
+
+        function importAppDataFile(file) {
+            const reader = new FileReader();
+            reader.onload = () => {
+                try {
+                    const payload = JSON.parse(reader.result);
+                    const incoming = payload && payload.data ? payload.data : payload;
+                    if (!incoming || typeof incoming !== 'object') throw new Error('Not a Metcon backup file');
+                    if (!confirm('Import this backup? It replaces your current workout history, biometrics, weights and food logs on this device.')) return;
+                    Object.keys(incoming).forEach(k => {
+                        if (k === 'workout_history' || k === 'biometrics_history' || k === 'exercise_weights' || k === 'static_user_biometrics' || k.startsWith('food_log_')) {
+                            localStorage.setItem(k, JSON.stringify(incoming[k]));
+                        }
+                    });
+                    workoutHistory = loadUnifiedHistory();
+                    renderHistoryAndTrends();
+                    renderFoodLog();
+                    populateBiometricsFromHistory();
+                    alert('Backup imported.');
+                } catch (e) {
+                    alert('Could not import that file: ' + e.message);
+                }
+            };
+            reader.readAsText(file);
         }
 
         let calendarDisplayDate = new Date();
